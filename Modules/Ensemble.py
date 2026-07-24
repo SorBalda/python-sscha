@@ -139,7 +139,7 @@ class NumpyEncoder(json.JSONEncoder):
 class Ensemble:
     __debug_index__ = 0
 
-    def __init__(self, dyn0, T0, supercell = None, **kwargs):
+    def __init__(self, dyn0, T0, supercell = None, qspace_light = False, **kwargs):
         """
         PREPARE THE ENSEMBLE
         ====================
@@ -156,6 +156,17 @@ class Ensemble:
                 The temperature used to generate the ensemble.
             supercell: optional, list of int
                 The supercell dimension. If not provided, it will be determined by dyn0
+            qspace_light : bool
+                OPT-IN memory-light mode for the q-space (tdscha) pipeline.
+                If True, the (3N,3N) supercell polarization vectors are NEVER
+                materialized (pols_0 and current_pols stay None): the
+                ensemble keeps only the O(N) q-space frequencies and
+                polarizations plus the sorted-mode -> (iq, band) maps from
+                DiagonalizeSupercell(q_only=True). In this mode only
+                update_weights_fourier is available (the real-space
+                update_weights raises, since it genuinely needs the supercell
+                pols). Default False = standard behavior, identical to
+                previous versions.
             **kwargs : any other attribute of the ensemble
         """
 
@@ -178,6 +189,16 @@ class Ensemble:
         self.pols_q_0 = None
         self.w_q_current = None
         self.pols_q_current = None
+
+        # q-space light mode (see the qspace_light parameter above) and its
+        # sorted-supercell-mode -> (iq, band) maps from
+        # DiagonalizeSupercell(q_only=True). Must be set BEFORE dyn_0 below,
+        # whose __setattr__ hook branches on it.
+        self.qspace_light = bool(qspace_light)
+        self.mode_iq_0 = None
+        self.mode_band_0 = None
+        self.mode_iq_current = None
+        self.mode_band_current = None
 
         self.sscha_energies = []
         self.sscha_forces = []
@@ -304,12 +325,29 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
             super(Ensemble, self).__setattr__(name, value)
 
         if name == "dyn_0":
-            self.w_0, self.pols_0, self.w_q_0, self.pols_q_0 = value.DiagonalizeSupercell(return_qmodes=True)
-            self.current_dyn = value.Copy()
-            self.current_w = self.w_0.copy()
-            self.current_pols = self.pols_0.copy()
-            self.w_q_current = self.w_q_0.copy()
-            self.pols_q_current = self.pols_q_0.copy()
+            if self.__dict__.get("qspace_light", False):
+                # q-space light mode: q_only=True never assembles the (3N,3N)
+                # supercell polarization matrix. Only the O(N) frequencies,
+                # the q-space pols and the sorted-mode -> (iq, band) maps are
+                # stored; pols_0/current_pols stay None (the q-space pipeline
+                # never reads them).
+                self.w_0, self.mode_iq_0, self.mode_band_0, self.w_q_0, self.pols_q_0 = \
+                    value.DiagonalizeSupercell(q_only=True)
+                self.pols_0 = None
+                self.current_pols = None
+                self.mode_iq_current = self.mode_iq_0.copy()
+                self.mode_band_current = self.mode_band_0.copy()
+                self.current_dyn = value.Copy()
+                self.current_w = self.w_0.copy()
+                self.w_q_current = self.w_q_0.copy()
+                self.pols_q_current = self.pols_q_0.copy()
+            else:
+                self.w_0, self.pols_0, self.w_q_0, self.pols_q_0 = value.DiagonalizeSupercell(return_qmodes=True)
+                self.current_dyn = value.Copy()
+                self.current_w = self.w_0.copy()
+                self.current_pols = self.pols_0.copy()
+                self.w_q_current = self.w_q_0.copy()
+                self.pols_q_current = self.pols_q_0.copy()
 
 
     def convert_units(self, new_units):
@@ -1618,6 +1656,39 @@ Error, the following stress files are missing from the ensemble:
         self.u_disps_qspace[:,:,0] += np.tile(delta.ravel(), (self.N, 1)) * np.sqrt(nq)
 
 
+    def _get_asr_modes_gamma(self, pols_q, mode_iq, mode_band, dyn):
+        """Reproduce ``super_struct.get_asr_modes(supercell_pols)`` using only the
+        Gamma block of the q-space polarizations, with NO (3N,3N) allocation.
+
+        A rigid mass-weighted translation exists only at q=Gamma, so the
+        full-supercell translational (ASR) mask equals the Gamma-block band mask
+        scattered back through the sorted-supercell-mode -> (iq, band) mapping
+        produced by ``DiagonalizeSupercell(q_only=True)``. Verified bitwise-
+        identical (np.array_equal) to ``get_asr_modes`` on GOLD size3/size5.
+
+        NOTE: valid ONLY for the ``one_dim_axis is None`` branch of
+        get_asr_modes (normal 3D crystals -- the q-space pipeline case). The
+        1D/molecular rotation branch is not reproduced here (it needs the full
+        supercell coords): callers MUST check ``one_dim_axis`` and fall back
+        to the legacy ``get_asr_modes(full_pols)`` path when it is set, as
+        update_weights_fourier does.
+
+        Parameters
+        ----------
+            pols_q : (3nat, 3nat, nq) complex128 -- q-space polarizations.
+            mode_iq, mode_band : (3*nat_sc,) intp -- sorted mode -> (iq, band).
+            dyn : Phonons -- provides unit-cell masses and the q list (for Gamma).
+
+        Returns
+        -------
+            (3*nat_sc,) bool -- True on translational (ASR) supercell modes.
+        """
+        masses_uc = dyn.structure.get_masses_array()
+        i_gamma = int(np.argmin([np.linalg.norm(q) for q in dyn.q_tot]))
+        gamma_band_mask = CC.Methods.get_translations(
+            np.real(pols_q[:, :, i_gamma]), masses_uc)
+        return (mode_iq == i_gamma) & gamma_band_mask[mode_band]
+
     def update_weights_fourier(self, new_dynamical_matrix, newT, timer=None):
         """
         IMPORTANCE SAMPLING
@@ -1673,17 +1744,42 @@ Error, the following stress files are missing from the ensemble:
         u_disp_fourier_old = self.u_disps_original_qspace
 
         if changed_dyn:
-            if timer:
-                w_new, pols, wqn, polsqn = timer.execute_timed_function(new_dynamical_matrix.DiagonalizeSupercell, return_qmodes=True)
+            if self.__dict__.get("qspace_light", False):
+                # Light mode: q_only diag, no (3N,3N) supercell pols ever.
+                # The sorted-mode -> (iq, band) maps are refreshed together
+                # with the dyn they describe, so the ASR masks below are
+                # always coherent.
+                if timer:
+                    w_new, mode_iq_n, mode_band_n, wqn, polsqn = timer.execute_timed_function(new_dynamical_matrix.DiagonalizeSupercell, q_only=True)
+                else:
+                    w_new, mode_iq_n, mode_band_n, wqn, polsqn = new_dynamical_matrix.DiagonalizeSupercell(q_only=True)
+                self.current_w = w_new.copy()
+                self.mode_iq_current = mode_iq_n.copy()
+                self.mode_band_current = mode_band_n.copy()
+                self.w_q_current = wqn.copy()
+                self.pols_q_current = polsqn.copy()
             else:
-                w_new, pols, wqn, polsqn = new_dynamical_matrix.DiagonalizeSupercell(return_qmodes=True)#new_super_dyn.DyagDinQ(0)
-            self.current_w = w_new.copy()
-            self.current_pols = pols.copy()
-            self.w_q_current = wqn.copy()
-            self.pols_q_current = polsqn.copy()
+                if timer:
+                    w_new, pols, wqn, polsqn = timer.execute_timed_function(new_dynamical_matrix.DiagonalizeSupercell, return_qmodes=True)
+                else:
+                    w_new, pols, wqn, polsqn = new_dynamical_matrix.DiagonalizeSupercell(return_qmodes=True)#new_super_dyn.DyagDinQ(0)
+                self.current_w = w_new.copy()
+                self.current_pols = pols.copy()
+                self.w_q_current = wqn.copy()
+                self.pols_q_current = polsqn.copy()
         else:
             w_new = self.current_w.copy()
-            pols  = self.current_pols.copy()
+            if self.__dict__.get("qspace_light", False):
+                if self.mode_iq_current is None:
+                    # Defensive: maps missing (e.g. the light flag was toggled
+                    # on an existing object). Recompute from the unchanged
+                    # current_dyn -- cheap q_only diag, no (3N,3N).
+                    _, self.mode_iq_current, self.mode_band_current, _, _ = \
+                        self.current_dyn.DiagonalizeSupercell(q_only=True)
+                mode_iq_n = self.mode_iq_current
+                mode_band_n = self.mode_band_current
+            else:
+                pols  = self.current_pols.copy()
             wqn = self.w_q_current.copy()
             polsqn = self.pols_q_current.copy()
             #w_new, pols = new_dynamical_matrix.DiagonalizeSupercell()#new_super_dyn.DyagDinQ(0)
@@ -1729,11 +1825,30 @@ Error, the following stress files are missing from the ensemble:
         #super_dyn = self.dyn_0.GenerateSupercellDyn(self.supercell)
 
         w_original = self.w_0.copy()
-        pols_original = self.pols_0.copy()
+        if not self.__dict__.get("qspace_light", False):
+            pols_original = self.pols_0.copy()
 
         # Exclude translations
         if not self.ignore_small_w:
-            trans_original = super_struct0.get_asr_modes(pols_original)
+            if self.__dict__.get("qspace_light", False):
+                if super_struct0.one_dim_axis is not None:
+                    # 1D/molecular system: get_asr_modes has a rotational
+                    # branch (one_dim_axis) that the Gamma-block helper does
+                    # not reproduce. Fall back to the legacy full-pols path
+                    # with a TRANSIENT (3N,3N) materialization (freed on
+                    # return) -- correctness over memory for this rare case.
+                    trans_original = super_struct0.get_asr_modes(
+                        self.dyn_0.DiagonalizeSupercell(return_qmodes=True)[1])
+                else:
+                    if self.mode_iq_0 is None:
+                        # Defensive (light flag toggled on an existing
+                        # object): recompute dyn_0's maps once (cheap q_only).
+                        _, self.mode_iq_0, self.mode_band_0, _, _ = \
+                            self.dyn_0.DiagonalizeSupercell(q_only=True)
+                    trans_original = self._get_asr_modes_gamma(
+                        self.pols_q_0, self.mode_iq_0, self.mode_band_0, self.dyn_0)
+            else:
+                trans_original = super_struct0.get_asr_modes(pols_original)
             # trans_original = CC.Methods.get_translations(pols_original, super_struct0.get_masses_array())
         else:
             trans_original = np.abs(w_original) < CC.Phonons.__EPSILON_W__
@@ -1751,7 +1866,17 @@ Error, the following stress files are missing from the ensemble:
 
 
         if not self.ignore_small_w:
-            trans_mask = super_structure.get_asr_modes(pols)
+            if self.__dict__.get("qspace_light", False):
+                if super_structure.one_dim_axis is not None:
+                    # 1D/molecular fallback: legacy full-pols path, transient
+                    # (3N,3N), see the trans_original branch above.
+                    trans_mask = super_structure.get_asr_modes(
+                        new_dynamical_matrix.DiagonalizeSupercell(return_qmodes=True)[1])
+                else:
+                    trans_mask = self._get_asr_modes_gamma(
+                        polsqn, mode_iq_n, mode_band_n, new_dynamical_matrix)
+            else:
+                trans_mask = super_structure.get_asr_modes(pols)
             # trans_mask = CC.Methods.get_translations(pols, super_structure.get_masses_array())
         else:
             trans_mask = np.abs(w_new) < CC.Phonons.__EPSILON_W__
@@ -1903,6 +2028,14 @@ DETAILS OF ERROR:
                 methods and application, but not for standard minimization.
                 Since it is the most time consuming part, it can be safely avoided.
         """
+
+        if getattr(self, "qspace_light", False):
+            raise RuntimeError(
+                "This ensemble was built with qspace_light=True: the "
+                "real-space update_weights needs the (3N,3N) supercell "
+                "polarization vectors, which light mode never materializes. "
+                "Use update_weights_fourier instead, or construct the "
+                "ensemble with qspace_light=False.")
 
         self.current_T = newT
 
