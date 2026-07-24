@@ -199,6 +199,12 @@ class Ensemble:
         self.mode_band_0 = None
         self.mode_iq_current = None
         self.mode_band_current = None
+        # Codex audit fix (2026-07-24): track which representation was refreshed by the latest importance
+        # sampling update. Q-space consumers use this to avoid mixing a fresh
+        # real-space force cache with a stale Fourier cache (or vice versa).
+        # Direct __dict__ writes in the update methods also keep old pickles,
+        # whose fixed-attribute list lacks this new field, usable.
+        self._last_weight_update_fourier = False
 
         self.sscha_energies = []
         self.sscha_forces = []
@@ -2004,6 +2010,7 @@ DETAILS OF ERROR:
         #print( "Time elapsed to update weights the sscha energies, forces and displacements:", t1 - t3, "s")
         else:
             self.current_dyn = new_dynamical_matrix.Copy()
+        self.__dict__["_last_weight_update_fourier"] = True
 
 
 
@@ -2221,6 +2228,7 @@ DETAILS OF ERROR:
         #print( "Time elapsed to update weights the sscha energies, forces and displacements:", t1 - t3, "s")
         else:
             self.current_dyn = new_dynamical_matrix.Copy()
+        self.__dict__["_last_weight_update_fourier"] = False
 
 
         if __DEBUG_RHO__:

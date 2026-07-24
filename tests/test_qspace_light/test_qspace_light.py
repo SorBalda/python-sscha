@@ -1,7 +1,7 @@
 """Regression tests for the opt-in qspace_light Ensemble mode.
 
 Covers:
-- light mode never materializes the (3N,3N) supercell pols and forbids the
+- standard 3D light mode does not retain (3N,3N) supercell pols and forbids the
   real-space update_weights (clear error instead of silent misbehavior);
 - default mode is unchanged (eager pols, real-space update works);
 - light update_weights_fourier reproduces the default fourier rho BITWISE,
@@ -78,6 +78,10 @@ def test_default_mode_unchanged():
     assert ens.pols_0 is not None and ens.pols_0.shape == (3 * nat_sc, 3 * nat_sc)
     assert ens.current_pols is not None
     ens.update_weights(_reordered_dyn(dyn, 1.1), T)
+    assert ens._last_weight_update_fourier is False
+    ens.__dict__.pop("_last_weight_update_fourier")  # emulate a pickle made before the Codex marker
+    ens.update_weights(_reordered_dyn(dyn, 1.05), T)
+    assert ens._last_weight_update_fourier is False
     assert np.all(np.isfinite(ens.rho))
 
 
@@ -96,6 +100,8 @@ def test_light_ft_rho_bitwise_vs_default_ft():
 
     ens_d.update_weights_fourier(new_dyn, T)
     ens_l.update_weights_fourier(new_dyn, T)
+    assert ens_d._last_weight_update_fourier is True
+    assert ens_l._last_weight_update_fourier is True
 
     assert np.array_equal(ens_l.rho, ens_d.rho), \
         "light fourier rho differs from the default fourier rho"
@@ -156,6 +162,8 @@ def test_light_1d_rotational_asr_fallback():
 
     ens_d.update_weights(new_dyn, T)          # legacy real-space reference
     ens_l.update_weights_fourier(new_dyn, T)  # light fourier with 1D fallback
+    assert ens_d._last_weight_update_fourier is False
+    assert ens_l._last_weight_update_fourier is True
 
     # Without the one_dim_axis fallback the light path would keep the
     # rotational mode in the reweighting (translations-only mask) and rho
