@@ -468,7 +468,7 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
         faster at each minimization steps
         """
         if self.N != len(self.structures):
-            self.N = self.structures
+            self.N = len(self.structures)
 
         # Check if th all_properties is initialized
         if len(self.all_properties) == 0:
@@ -517,7 +517,7 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
                 ) * CC.Units.A_TO_BOHR
 
             self.sscha_energies[:] = -julia.Main.multiply_vector_vector_fourier(
-                self.forces_qspace / CC.Units.A_TO_BOHR,
+                self.sscha_forces_qspace / CC.Units.A_TO_BOHR,
                 self.u_disps_qspace * CC.Units.A_TO_BOHR
             ) * 0.5 # The conversion is useless, keep it for clarity
 
@@ -544,6 +544,54 @@ Error, the supercell does not match with the q grid of the dynamical matrix.
         if self.fourier_gradient:
             self.init_q_opposite()
 
+        # The caches have been rebuilt from scratch: force the q-space
+        # consumers (QSpaceLanczos) to re-derive them from the real-space
+        # arrays rather than trusting a stale provenance marker.
+        self.__dict__["_last_weight_update_fourier"] = False
+
+
+    def _refresh_qspace_caches_from_real_space(self):
+        """
+        Rebuild u_disps_qspace, forces_qspace and sscha_forces_qspace by
+        Fourier transforming the current real-space arrays.
+
+        After a real-space update_weights(new_dyn), u_disps and sscha_forces
+        are coherent with current_dyn (including relaxed centroids), so their
+        Fourier transform is the coherent q-space cache. Unlike init(), this
+        method does not touch rho, sscha_energies, u_disps, u_disps_original
+        or the real-space sscha_forces.
+        """
+        if not __JULIA_EXT__:
+            raise ImportError("The julia extension is required to refresh the q-space caches.")
+
+        nat_sc = self.supercell_structure.N_atoms
+        self.u_disps_qspace = julia.Main.vector_r2q(
+            self.u_disps,
+            self.q_grid,
+            self.itau,
+            self.r_lat,
+        )
+        self.forces_qspace = julia.Main.vector_r2q(
+            self.forces.reshape((self.N, 3 * nat_sc)),
+            self.q_grid,
+            self.itau,
+            self.r_lat,
+        )
+        self.sscha_forces_qspace = julia.Main.vector_r2q(
+            np.reshape(self.sscha_forces, (self.N, 3 * nat_sc)),
+            self.q_grid,
+            self.itau,
+            self.r_lat,
+        )
+        # The dyn_0 baseline never changes after generation/load.
+        self.u_disps_original_qspace = julia.Main.vector_r2q(
+            self.u_disps_original,
+            self.q_grid,
+            self.itau,
+            self.r_lat,
+        )
+        if self.q_opposite_index is None:
+            self.init_q_opposite()
 
 
     def load(self, data_dir, population, N, verbose = False, load_displacements = True, raise_error_on_not_found = False, load_noncomputed_ensemble = False, skip_extra_rows = False,
@@ -1342,9 +1390,9 @@ Error, the following stress files are missing from the ensemble:
             self.sscha_forces_qspace = - julia.Main.multiply_matrix_vector_fourier(
                 dynq,
                 self.u_disps_original_qspace * CC.Units.A_TO_BOHR,
-            )
-            self.sscha_energies[:] = julia.Main.multiply_vector_vector_fourier(
-                self.sscha_forces_qspace,
+            ) / CC.Units.BOHR_TO_ANGSTROM
+            self.sscha_energies[:] = -julia.Main.multiply_vector_vector_fourier(
+                self.sscha_forces_qspace / CC.Units.A_TO_BOHR,
                 self.u_disps_original_qspace * CC.Units.A_TO_BOHR
             ) * 0.5
 
@@ -1352,6 +1400,9 @@ Error, the following stress files are missing from the ensemble:
         self.rho = np.ones(self.N, dtype = np.float64)
         self.current_dyn = self.dyn_0.Copy()
         self.current_T = self.T0
+        # Freshly (re)generated ensemble: no reweight has happened yet, so
+        # the q-space caches must be re-derived by their consumers.
+        self.__dict__["_last_weight_update_fourier"] = False
 
         # Setup that both forces and stresses are not computed
         self.stress_computed = np.zeros(self.N, dtype = bool)
@@ -1654,6 +1705,11 @@ Error, the following stress files are missing from the ensemble:
         Update the displacement vector in fourier space
         using the new structure.
         """
+        if np.linalg.norm(self.q_grid[0]) > 1e-8:
+            raise ValueError("update_displacements assumes Gamma is the "
+                             "first q point (q_tot[0]); reorder the q points "
+                             "first (e.g. with Phonons.AdjustQStar).")
+
         self.u_disps_qspace[:,:,:] = self.u_disps_original_qspace.copy()
         delta = self.dyn_0.structure.coords - new_structure.coords
 
@@ -1712,6 +1768,11 @@ Error, the following stress files are missing from the ensemble:
             new_T : float
                 The new temperature.
         """
+
+        # Mark the caches as dirty until this update completes: if an
+        # exception interrupts the method halfway, consumers (QSpaceLanczos)
+        # must re-derive the q-space caches instead of trusting the marker.
+        self.__dict__["_last_weight_update_fourier"] = False
 
         self.current_T = newT
 
@@ -2044,6 +2105,9 @@ DETAILS OF ERROR:
                 "Use update_weights_fourier instead, or construct the "
                 "ensemble with qspace_light=False.")
 
+        # Dirty until the update completes (see update_weights_fourier).
+        self.__dict__["_last_weight_update_fourier"] = False
+
         self.current_T = newT
 
         # Check if the dynamical matrix has changed
@@ -2331,6 +2395,11 @@ DETAILS OF ERROR:
         transform to avoid doing the average once more.
         """
 
+
+        if np.linalg.norm(self.q_grid[0]) > 1e-8:
+            raise ValueError("get_fourier_forces assumes Gamma is the first "
+                             "q point (q_tot[0]); reorder the q points first "
+                             "(e.g. with Phonons.AdjustQStar).")
 
         delta_forces = np.real(self.forces_qspace[:, :, 0] - self.sscha_forces_qspace[:, :, 0])
         nq = self.q_grid.shape[0]
