@@ -9,7 +9,13 @@ Covers:
   maps must be refreshed together with the dyn they describe);
 - the Gamma-block ASR mask equals Structure.get_asr_modes ground truth;
 - 1D systems (one_dim_axis set) take the legacy rotational ASR branch in
-  light mode too (fallback with transient full pols).
+  light mode too (fallback with transient full pols);
+- the fourier sscha_energies (init / init_from_structures) match the
+  real-space formula in value, sign and units;
+- _refresh_qspace_caches_from_real_space keeps the current (possibly
+  relaxed) centroids and has no side effects on the real-space state;
+- the provenance marker goes dirty when an update is interrupted midway;
+- get_fourier_forces refuses a q grid where Gamma is not the first point.
 """
 import os
 import pytest
@@ -170,3 +176,126 @@ def test_light_1d_rotational_asr_fallback():
     # would be wildly different; with it, only cross-path fp noise remains.
     assert np.allclose(ens_l.rho, ens_d.rho, rtol=1e-6), \
         "1D light fourier rho does not match the real-space reference"
+
+
+@needs_julia
+def test_generate_fourier_sscha_energies_and_forces():
+    """After generate(), the fourier-side sscha_energies must equal the
+    real-space SSCHA formula (they used to have the wrong sign) and
+    sscha_forces_qspace must be stored in Ry/A (a conversion was missing)."""
+    dyn = _get_dyn()
+    T = 300.0
+    np.random.seed(5)
+    ens = sscha.Ensemble.Ensemble(dyn, T)
+    ens.generate(4)
+
+    e_ref, f_ref = ens.dyn_0.get_energy_forces(None, displacement=ens.u_disps)
+    assert np.allclose(ens.sscha_energies, e_ref, rtol=1e-8, atol=1e-12)
+
+    f_back = sscha.Ensemble.julia.Main.vector_q2r(
+        ens.sscha_forces_qspace, ens.q_grid, ens.itau, ens.r_lat)
+    assert np.allclose(f_back.reshape(f_ref.shape), f_ref,
+                       rtol=1e-6, atol=1e-10)
+
+
+@needs_julia
+def test_init_fourier_sscha_energies_match_realspace():
+    """Ensemble.init() on the fourier path must compute sscha_energies from
+    the SSCHA forces (it used to use the ab-initio forces_qspace)."""
+    dyn = _get_dyn()
+    T = 300.0
+    np.random.seed(6)
+    ens = sscha.Ensemble.Ensemble(dyn, T)
+    ens.generate(4)
+    ens.fourier_gradient = True
+    ens.init()
+    assert ens._last_weight_update_fourier is False
+
+    e_ref, f_ref = ens.dyn_0.get_energy_forces(None, displacement=ens.u_disps)
+    assert np.allclose(ens.sscha_energies, e_ref, rtol=1e-8, atol=1e-12)
+    assert np.allclose(ens.sscha_forces, f_ref, rtol=1e-6, atol=1e-10)
+
+
+@needs_julia
+def test_refresh_qspace_after_realspace_update_relaxed_structure():
+    """After a real-space update_weights with moved centroids, the targeted
+    q-space refresh must describe the displacements w.r.t. the NEW centroids
+    and leave rho, sscha_energies and the dyn_0 baseline untouched
+    (Ensemble.init() would reset the displacements to dyn_0's centroids and
+    overwrite the real-space state)."""
+    dyn = _get_dyn()
+    T = 300.0
+    np.random.seed(7)
+    ens = sscha.Ensemble.Ensemble(dyn, T)
+    ens.generate(6)
+
+    new_dyn = _reordered_dyn(dyn, 1.2)
+    new_dyn.structure.coords[1, :] += 0.03  # relaxed centroid
+    ens.update_weights(new_dyn, T)
+    assert ens._last_weight_update_fourier is False
+
+    before = {
+        "rho": ens.rho.copy(),
+        "sscha_energies": ens.sscha_energies.copy(),
+        "sscha_forces": ens.sscha_forces.copy(),
+        "u_disps": ens.u_disps.copy(),
+        "u_disps_original": ens.u_disps_original.copy(),
+    }
+    ens._refresh_qspace_caches_from_real_space()
+
+    # No side effects on the real-space state
+    for key, val in before.items():
+        assert np.array_equal(getattr(ens, key), val), \
+            "refresh modified ensemble.%s" % key
+
+    # Round trip: the q-space displacements are the CURRENT ones
+    u_back = sscha.Ensemble.julia.Main.vector_q2r(
+        ens.u_disps_qspace, ens.q_grid, ens.itau, ens.r_lat)
+    assert np.allclose(u_back, ens.u_disps, atol=1e-10)
+    # ...and NOT the dyn_0-referenced ones
+    assert not np.allclose(u_back, ens.u_disps_original, atol=1e-6)
+
+    # SSCHA forces coherent with what update_weights computed (current_dyn)
+    f_back = sscha.Ensemble.julia.Main.vector_q2r(
+        ens.sscha_forces_qspace, ens.q_grid, ens.itau, ens.r_lat)
+    assert np.allclose(f_back.reshape(ens.sscha_forces.shape),
+                       ens.sscha_forces, atol=1e-10)
+
+    # The dyn_0 baseline is transformed from u_disps_original, not clobbered
+    u0_back = sscha.Ensemble.julia.Main.vector_q2r(
+        ens.u_disps_original_qspace, ens.q_grid, ens.itau, ens.r_lat)
+    assert np.allclose(u0_back, ens.u_disps_original, atol=1e-10)
+
+
+@needs_julia
+def test_marker_dirty_on_interrupted_update(monkeypatch):
+    """If an update dies halfway, the provenance marker must be left dirty so
+    that QSpaceLanczos re-derives the caches instead of trusting them."""
+    dyn = _get_dyn()
+    T = 300.0
+    np.random.seed(8)
+    ens = sscha.Ensemble.Ensemble(dyn, T)
+    ens.generate(4)
+    ens.update_weights_fourier(dyn.Copy(), T)
+    assert ens._last_weight_update_fourier is True
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(sscha.Ensemble.Ensemble, "update_displacements", boom)
+    with pytest.raises(RuntimeError):
+        ens.update_weights_fourier(_reordered_dyn(dyn, 1.3), T)
+    assert ens._last_weight_update_fourier is False
+
+
+@needs_julia
+def test_get_fourier_forces_requires_gamma_first():
+    dyn = _get_dyn()
+    T = 300.0
+    np.random.seed(9)
+    ens = sscha.Ensemble.Ensemble(dyn, T)
+    ens.generate(4)
+    ens.get_fourier_forces(get_error=False)  # Gamma first: fine
+    ens.q_grid = np.roll(ens.q_grid, 1, axis=0)
+    with pytest.raises(ValueError):
+        ens.get_fourier_forces(get_error=False)
