@@ -299,3 +299,42 @@ def test_get_fourier_forces_requires_gamma_first():
     ens.q_grid = np.roll(ens.q_grid, 1, axis=0)
     with pytest.raises(ValueError):
         ens.get_fourier_forces(get_error=False)
+
+
+@needs_julia
+def test_fourier_update_rejects_reordered_q_and_changed_cell():
+    """update_weights_fourier contracts dynq with u_disps_qspace index by
+    index: a dyn with permuted q_tot or a different unit cell must be
+    rejected loudly instead of silently mixing q points."""
+    dyn = _get_dyn()
+    T = 300.0
+    np.random.seed(10)
+    ens = sscha.Ensemble.Ensemble(dyn, T)
+    ens.generate(4)
+
+    # Permuted q ordering (swap two non-Gamma points)
+    perm_dyn = dyn.Copy()
+    perm_dyn.q_tot[1], perm_dyn.q_tot[2] = \
+        perm_dyn.q_tot[2].copy(), perm_dyn.q_tot[1].copy()
+    perm_dyn.dynmats[1], perm_dyn.dynmats[2] = \
+        perm_dyn.dynmats[2].copy(), perm_dyn.dynmats[1].copy()
+    with pytest.raises(ValueError):
+        ens.update_weights_fourier(perm_dyn, T)
+
+    # Changed unit cell (uniform 1% strain)
+    cell_dyn = dyn.Copy()
+    cell_dyn.structure.unit_cell = cell_dyn.structure.unit_cell * 1.01
+    with pytest.raises(ValueError):
+        ens.update_weights_fourier(cell_dyn, T)
+
+    # A tiny strain must be rejected too: the guard uses rtol=0, so the
+    # stated atol=1e-8 is the actual tolerance (np.allclose's default
+    # rtol=1e-5 would silently let ~1e-5 relative strains through)
+    tiny_dyn = dyn.Copy()
+    tiny_dyn.structure.unit_cell = tiny_dyn.structure.unit_cell * (1 + 3e-6)
+    with pytest.raises(ValueError):
+        ens.update_weights_fourier(tiny_dyn, T)
+
+    # The unmodified dyn still works after the failed attempts
+    ens.update_weights_fourier(_reordered_dyn(dyn, 1.1), T)
+    assert np.all(np.isfinite(ens.rho))

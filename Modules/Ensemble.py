@@ -1774,6 +1774,32 @@ Error, the following stress files are missing from the ensemble:
         # must re-derive the q-space caches instead of trusting the marker.
         self.__dict__["_last_weight_update_fourier"] = False
 
+        # Fail fast on two silent-corruption scenarios. The fourier update
+        # contracts dynq[:, :, i] with u_disps_qspace[:, :, i] index by
+        # index, so the q ordering of the new dyn MUST match the generating
+        # one; and r_lat/q_grid are never rebuilt, so the lattice must be
+        # unchanged.
+        if len(new_dynamical_matrix.q_tot) != len(self.dyn_0.q_tot) or \
+           not np.allclose(np.array(new_dynamical_matrix.q_tot),
+                           np.array(self.dyn_0.q_tot), atol=1e-6, rtol=0):
+            raise ValueError(
+                "update_weights_fourier: the q points of the new dynamical "
+                "matrix differ (in values or ordering) from those of the "
+                "generating dyn. The Fourier reweighting contracts the two "
+                "index by index, which would silently mix different q "
+                "points. Reorder the new dyn to match dyn_0.q_tot (beware: "
+                "AdjustQStar can change the ordering).")
+        if not np.allclose(new_dynamical_matrix.structure.unit_cell,
+                           self.dyn_0.structure.unit_cell,
+                           atol=1e-8, rtol=0):
+            raise ValueError(
+                "update_weights_fourier: the unit cell of the new dynamical "
+                "matrix differs from the generating one. Variable-cell "
+                "reweighting is not supported on the Fourier path (r_lat "
+                "and q_grid are fixed at generation, and the Gamma-only "
+                "displacement shift assumes an unchanged lattice). Use the "
+                "real-space update_weights instead.")
+
         self.current_T = newT
 
         # Check if the dynamical matrix has changed
